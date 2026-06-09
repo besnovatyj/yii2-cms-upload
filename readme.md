@@ -196,6 +196,33 @@ use Besnovatyj\Upload\heap\ThumbnailMode;
 ]
 ```
 
+### Превью в webp/avif (параметр `format`)
+
+Формат превью задаётся per-профильно и не зависит от формата оригинала:
+
+```php
+'thumbnails' => [
+    // формат оригинала (как раньше)
+    new ThumbnailProfile('admin', width: 100, height: 70),
+    // современный формат отдачи: энкодер + {extension} в пути превью станут webp
+    new ThumbnailProfile('thumb', width: 370, height: 370, format: 'webp'),
+    new ThumbnailProfile('hero', width: 1600, height: 900, format: 'avif', quality: 60),
+],
+```
+
+Принципы:
+
+- **Оригинал не перекодируется** — `format` касается только превью (оригинал остаётся
+  источником для регенерации и скачивания).
+- `format` определяет энкодер imagine/Imagick и подставляется в `{extension}` шаблона
+  `thumbPathTemplate` — `getThumbUrl()` автоматически вернёт URL с новым расширением
+  (`cache/users/5/thumb_1.webp`).
+- Поддерживаемые значения зависят от сборки Imagick: проверить —
+  `php -r "print_r(Imagick::queryFormats('WEBP')); print_r(Imagick::queryFormats('AVIF'));"`.
+- `null` (дефолт) — прежнее поведение: формат оригинала.
+- Рекомендация: `webp` — безопасный дефолт для превью (поддержка браузерами ~98%);
+  `avif` — точечно для тяжёлых изображений (энкодинг заметно дороже, поддержка ~95%).
+
 ### Кастомная генерация имени
 
 ```php
@@ -236,6 +263,7 @@ $result->cleanup(); // удалить временный файл
 | Файловые операции       | Разбросаны по behavior-ам                 | Изолированы в `LocalStorage`          |
 | Резолвинг путей         | 30-строчный regex callback                | `PathResolver` с `strtr()`            |
 | Конфигурация превью     | Сырые массивы                             | `ThumbnailProfile` (typed VO)         |
+| Формат превью           | Только формат оригинала                   | Per-профильный `format` (webp/avif/…) |
 | Режим превью            | Магическая строка `'thumbsType'`          | `ThumbnailMode` enum                  |
 | Драйвер изображений     | Хардкод IMAGICK каждый вызов              | Настраивается в конструкторе          |
 | Обработка ошибок превью | Нет (crash)                               | try/catch на каждый профиль           |

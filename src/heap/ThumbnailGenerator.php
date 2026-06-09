@@ -88,9 +88,15 @@ final readonly class ThumbnailGenerator
                 ? Image::thumbnail($sourceAbsolutePath, $profile->width, $profile->height)
                 : Image::resize($sourceAbsolutePath, $profile->width, $profile->height);
 
-            // Сохраняем во временный файл, затем через storage
+            // Сохраняем во временный файл, затем через storage.
+            // Формат задаём ЯВНО (а не расширением пути): tempnam() даёт файл без расширения,
+            // по которому imagine не смог бы определить энкодер. Формат профиля (webp/avif/...)
+            // переопределяет формат оригинала.
             $tempPath = tempnam(sys_get_temp_dir(), 'thumb_');
-            $image->save($tempPath, ['quality' => $profile->quality]);
+            $image->save($tempPath, [
+                'format' => $this->resolveFormat($profile, $sourceAbsolutePath),
+                'quality' => $profile->quality,
+            ]);
 
             $this->storage->save($relativePath, $tempPath);
             @unlink($tempPath);
@@ -99,5 +105,19 @@ final readonly class ThumbnailGenerator
         } catch (Throwable $e) {
             Yii::error("Ошибка генерации превью '$profile->name': {$e->getMessage()}", __METHOD__);
         }
+    }
+
+    /**
+     * Формат энкодера для превью: формат профиля (webp/avif/...) либо формат оригинала.
+     * Нормализован под imagine ('jpg' → 'jpeg').
+     */
+    private function resolveFormat(ThumbnailProfile $profile, string $sourceAbsolutePath): string
+    {
+        $format = strtolower($profile->format ?? pathinfo($sourceAbsolutePath, PATHINFO_EXTENSION));
+
+        return match ($format) {
+            '', 'jpg' => 'jpeg',
+            default => $format,
+        };
     }
 }

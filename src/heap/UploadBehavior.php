@@ -42,7 +42,7 @@ use yii\web\UploadedFile;
  *     'pathTemplate' => 'origin/users/{attr.user_id}/{pk}.{extension}',
  *     'thumbnails' => [
  *         new ThumbnailProfile('admin', width: 100, height: 70),
- *         new ThumbnailProfile('thumb', width: 370, height: 370),
+ *         new ThumbnailProfile('thumb', width: 370, height: 370, format: 'webp'),
  *     ],
  *     'thumbPathTemplate' => 'cache/users/{attr.user_id}/{profile}_{pk}.{extension}',
  * ]
@@ -330,7 +330,24 @@ final class UploadBehavior extends Behavior
     private function resolveThumbPath(string $profile): string
     {
         [$filename, $extension] = $this->parseAttributeValue();
+
+        // Формат профиля (webp/avif/...) переопределяет {extension} оригинала в пути превью.
+        $extension = $this->findProfile($profile)?->format ?? $extension;
+
         return PathResolver::resolve($this->thumbPathTemplate, $this->owner, $this->attribute, $extension, $filename, $profile);
+    }
+
+    /**
+     * Находит профиль превью по имени.
+     */
+    private function findProfile(string $name): ?ThumbnailProfile
+    {
+        foreach ($this->thumbnails as $profile) {
+            if ($profile->name === $name) {
+                return $profile;
+            }
+        }
+        return null;
     }
 
     /**
