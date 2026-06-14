@@ -12,7 +12,8 @@
   ],
   "minimum-stability": "stable",
   "extra": {
-    "bootstrap": "Besnovatyj\\Upload\\Bootstrap"
+    "bootstrap": "Besnovatyj\\Upload\\Bootstrap",
+    "bescms": { "kind": "package" }
   },
   "keywords": [
     "yii2",
