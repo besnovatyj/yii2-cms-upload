@@ -1,7 +1,6 @@
 {
   "name": "besnovatyj/yii2-cms-upload",
   "description": "Функционал загрузок для Yii2 CMS",
-  "version": "1.0.0",
   "type": "yii2-extension",
   "license": "MIT",
   "authors": [
