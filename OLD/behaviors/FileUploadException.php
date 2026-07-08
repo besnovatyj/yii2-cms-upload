@@ -32,7 +32,7 @@ class FileUploadException extends Exception
         $errorCode,
         $defaultMessage = 'Unknown error occurred.',
         $code = 0,
-        Exception $previous = null
+        ?Exception $previous = null
     ) {
         $this->errorCode = $errorCode;
 
