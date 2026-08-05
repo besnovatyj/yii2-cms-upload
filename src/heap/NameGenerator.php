@@ -9,6 +9,8 @@ declare(strict_types=1);
 
 namespace Besnovatyj\Upload\heap;
 
+use yii\helpers\Inflector;
+
 /**
  * Утилита генерации и санитизации имён файлов.
  */
@@ -17,12 +19,21 @@ final class NameGenerator
     /**
      * Очищает имя файла от небезопасных символов.
      *
+     * Кириллица (и прочие не-ASCII) транслитерируется в латиницу, а не
+     * заменяется на дефисы: старый вариант бил по строке побайтово (в
+     * preg_replace не было модификатора /u), из-за чего «Расчёт» превращался
+     * в цепочку дефисов. Флаг /u делает замену посимвольной.
+     *
      * @param string $filename Имя файла без расширения
      * @return string Очищенное имя
      */
     public static function sanitize(string $filename): string
     {
-        return preg_replace('/[^\w\-.]/', '-', $filename);
+        $filename = Inflector::transliterate($filename);
+        $filename = preg_replace('/[^\w\-.]+/u', '-', $filename);
+        $filename = trim($filename, '-');
+
+        return $filename !== '' ? $filename : 'file';
     }
 
     /**
