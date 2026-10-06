@@ -10,14 +10,17 @@ declare(strict_types=1);
 namespace Besnovatyj\Upload\heap;
 
 use Closure;
+use Besnovatyj\Upload\db\AfterCommit;
 use Besnovatyj\Upload\heap\Storage\StorageInterface;
+use Besnovatyj\Upload\thumbnails\ThumbnailCoordinator;
+use Besnovatyj\Upload\thumbnails\ThumbnailDispatcherInterface;
+use Besnovatyj\Upload\thumbnails\ThumbnailTarget;
+use Besnovatyj\Upload\thumbnails\ThumbnailTask;
 use Yii;
 use yii\base\Behavior;
 use yii\base\InvalidCallException;
 use yii\base\InvalidConfigException;
 use yii\db\ActiveRecord;
-use yii\imagine\BaseImage;
-use yii\imagine\Image;
 use yii\web\UploadedFile;
 
 /**
@@ -48,11 +51,15 @@ use yii\web\UploadedFile;
  * ]
  * ```
  *
+ * Файловые операции (сохранение оригинала, удаление старых файлов) и постановка превью выполняются
+ * после коммита внешней транзакции ({@see AfterCommit}): при откате диск остаётся согласованным с БД.
+ * Когда генерировать превью — сразу или в очереди — решает {@see ThumbnailDispatcherInterface} из DI.
+ *
  * @property ActiveRecord $owner
  */
 final class UploadBehavior extends Behavior
 {
-    /** @event Event — событие после сохранения файла */
+    /** @event Event — событие после сохранения файла (срабатывает после коммита транзакции) */
     public const string EVENT_AFTER_FILE_SAVE = 'afterFileSave';
 
     // --- Конфигурация ---
@@ -75,14 +82,14 @@ final class UploadBehavior extends Behavior
     /** @var string|null Шаблон относительного пути для превью (обязателен если thumbnails не пуст) */
     public ?string $thumbPathTemplate = null;
 
-    /** @var bool Генерировать превью при сохранении модели */
+    /** @var bool Ставить генерацию превью при сохранении модели */
     public bool $createThumbsOnSave = true;
 
-    /** @var bool Генерировать превью при первом запросе URL */
+    /**
+     * @var bool Проверять наличие превью при запросе URL: если превью нет — отдать URL оригинала
+     *           и поставить генерацию ({@see ThumbnailCoordinator}). false — URL превью без обращения к ФС.
+     */
     public bool $createThumbsOnRequest = true;
-
-    /** @var string Драйвер обработки изображений: Image::DRIVER_IMAGICK, Image::DRIVER_GD2 или Image::DRIVER_GMAGICK */
-    public string $imageDriver = BaseImage::DRIVER_IMAGICK;
 
     // --- Внутреннее состояние ---
 
@@ -92,9 +99,13 @@ final class UploadBehavior extends Behavior
     /** @var StorageInterface Экземпляр хранилища из DIC */
     private StorageInterface $storage;
 
-    public function __construct(StorageInterface $storage, $config = [])
+    /** @var ThumbnailCoordinator Постановка генерации превью и URL превью с фолбэком на оригинал */
+    private ThumbnailCoordinator $coordinator;
+
+    public function __construct(StorageInterface $storage, ThumbnailCoordinator $coordinator, $config = [])
     {
         $this->storage = $storage;
+        $this->coordinator = $coordinator;
         parent::__construct($config);
     }
 
@@ -153,7 +164,7 @@ final class UploadBehavior extends Behavior
 
     /**
      * Подготавливает имя файла перед сохранением модели.
-     * При обновлении с новым файлом — удаляет старый.
+     * При обновлении с новым файлом — удаляет старый (после коммита).
      */
     public function beforeSave(): void
     {
@@ -178,9 +189,11 @@ final class UploadBehavior extends Behavior
     }
 
     /**
-     * Физически сохраняет файл и генерирует превью после сохранения модели.
+     * Сохраняет файл и ставит генерацию превью после сохранения модели.
      *
-     * @throws FileUploadException
+     * Сами операции выполняются после коммита транзакции: пути вычисляются сейчас, пока модель
+     * в актуальном состоянии, а запись на диск и постановка превью — когда запись точно в БД.
+     * Временный файл загрузки живёт до конца запроса, поэтому к моменту коммита он ещё на месте.
      */
     public function afterSave(): void
     {
@@ -188,27 +201,30 @@ final class UploadBehavior extends Behavior
             return;
         }
 
-        $relativePath = $this->resolveFilePath();
-
-        // Сохраняем загруженный файл через storage
         $tempPath = $this->file->tempName;
-        $this->storage->save($relativePath, $tempPath);
-
-        // Генерируем превью если нужно
-        if ($this->createThumbsOnSave && !empty($this->thumbnails)) {
-            $this->generateThumbnails();
-        }
-
-        $this->owner->trigger(self::EVENT_AFTER_FILE_SAVE);
         $this->file = null;
+
+        $relativePath = $this->resolveFilePath();
+        $task = $this->createThumbsOnSave ? $this->buildThumbnailTask() : null;
+        $owner = $this->owner;
+
+        AfterCommit::run($owner::getDb(), function () use ($relativePath, $tempPath, $task, $owner): void {
+            $this->storage->save($relativePath, $tempPath);
+
+            if ($task !== null) {
+                $this->coordinator->dispatch($task);
+            }
+
+            $owner->trigger(self::EVENT_AFTER_FILE_SAVE);
+        });
     }
 
     /**
-     * Удаляет файл и превью перед удалением модели.
+     * Удаляет файл и превью при удалении модели (после коммита).
      */
     public function beforeDelete(): void
     {
-        $this->deleteCurrentFiles();
+        $this->deleteFilesAfterCommit($this->currentFilePaths());
     }
 
     // ==================== Публичный API ====================
@@ -249,6 +265,10 @@ final class UploadBehavior extends Behavior
     /**
      * Возвращает публичный URL превью.
      *
+     * Если превью ещё нет (идёт фоновая генерация, кеш статики очищен), возвращается URL оригинала,
+     * а генерация ставится в очередь — посетитель всегда видит правильное изображение.
+     * URL готового превью несёт версию `?v=<mtime>` (см. {@see ThumbnailCoordinator}).
+     *
      * @param string $attribute Имя атрибута
      * @param string $profile Имя профиля превью
      * @param string|null $emptyUrl URL по умолчанию, если файл не загружен
@@ -261,13 +281,58 @@ final class UploadBehavior extends Behavior
             return $emptyUrl;
         }
 
-        // Генерируем превью по запросу, если нужно
-        if ($behavior->createThumbsOnRequest && !empty($behavior->thumbnails)) {
-            $behavior->generateThumbnails();
+        $relativePath = $behavior->resolveThumbPath($profile);
+
+        $isKnownProfile = $behavior->findProfile($profile) !== null;
+        if (!$isKnownProfile) {
+            // Задание такой путь не создаст, а сторож считал бы его вечно пропавшим.
+            Yii::warning("UploadBehavior: профиль превью '$profile' не настроен для атрибута '$attribute'.", __METHOD__);
         }
 
-        $relativePath = $behavior->resolveThumbPath($profile);
-        return $behavior->storage->getUrl($relativePath);
+        if (!$isKnownProfile || !$behavior->createThumbsOnRequest) {
+            return $behavior->storage->getUrl($relativePath);
+        }
+
+        return $behavior->coordinator->url($relativePath, $behavior->buildThumbnailTask(...));
+    }
+
+    /**
+     * Готово ли превью профиля (файл превью есть в хранилище).
+     *
+     * Для интерфейсов, которым нужно показать статус генерации (например, админский виджет коллекции).
+     *
+     * @param string $attribute Имя атрибута
+     * @param string $profile Имя профиля превью
+     * @return bool
+     */
+    public function hasThumb(string $attribute, string $profile = 'thumb'): bool
+    {
+        $behavior = self::findBehavior($this->owner, $attribute);
+        if (!$this->owner->{$attribute}) {
+            return false;
+        }
+
+        return $behavior->storage->exists($behavior->resolveThumbPath($profile));
+    }
+
+    /**
+     * Задание на генерацию всех превью файла записи или null, если файла или профилей нет.
+     *
+     * Статический вход для сервисов (прогрев, повтор из журнала сбоев), работающих с моделью снаружи.
+     *
+     * @param ActiveRecord $model Запись с UploadBehavior
+     * @param string $attribute Имя атрибута
+     * @param bool $force Пересоздать существующие превью
+     * @throws InvalidCallException Если у модели нет UploadBehavior для атрибута
+     */
+    public static function thumbnailTaskOf(ActiveRecord $model, string $attribute, bool $force = false): ?ThumbnailTask
+    {
+        $behavior = self::findBehavior($model, $attribute);
+        if (!$model->{$attribute} || $behavior->thumbnails === []) {
+            return null;
+        }
+
+        return $behavior->buildThumbnailTask($force);
     }
 
     /**
@@ -367,39 +432,65 @@ final class UploadBehavior extends Behavior
     }
 
     /**
-     * Генерирует превью для текущего файла.
+     * Задание на генерацию всех превью текущего файла.
+     *
+     * Пути вычисляются сейчас, по текущему состоянию модели: воркеру не нужны ни модель, ни БД.
+     *
+     * @param bool $force Пересоздать существующие превью
      */
-    private function generateThumbnails(): void
+    private function buildThumbnailTask(bool $force = false): ThumbnailTask
     {
-        $filePath = $this->resolveFilePath();
-        $sourceAbsolutePath = $this->storage->getAbsolutePath($filePath);
-
-        $generator = new ThumbnailGenerator($this->storage, $this->imageDriver);
-        $generator->generate(
-            $sourceAbsolutePath,
+        $targets = array_map(
+            fn(ThumbnailProfile $profile): ThumbnailTarget => new ThumbnailTarget($profile, $this->resolveThumbPath($profile->name)),
             $this->thumbnails,
-            fn(ThumbnailProfile $profile): string => $this->resolveThumbPath($profile->name),
         );
+
+        return new ThumbnailTask($this->resolveFilePath(), $targets, $force);
     }
 
     /**
-     * Удаляет файлы текущей записи (оригинал + все превью).
+     * Относительные пути файлов текущей записи (оригинал + все превью).
+     *
+     * @return string[]
      */
-    private function deleteCurrentFiles(): void
+    private function currentFilePaths(): array
     {
         if (!$this->owner->{$this->attribute}) {
+            return [];
+        }
+
+        $paths = [$this->resolveFilePath()];
+        foreach ($this->thumbnails as $profile) {
+            $paths[] = $this->resolveThumbPath($profile->name);
+        }
+
+        return $paths;
+    }
+
+    /**
+     * Удаляет файлы после коммита транзакции; при откате файлы остаются на месте.
+     *
+     * @param string[] $paths Относительные пути
+     */
+    private function deleteFilesAfterCommit(array $paths): void
+    {
+        if ($paths === []) {
             return;
         }
 
-        $this->storage->delete($this->resolveFilePath());
-
-        foreach ($this->thumbnails as $profile) {
-            $this->storage->delete($this->resolveThumbPath($profile->name));
-        }
+        AfterCommit::run($this->owner::getDb(), function () use ($paths): void {
+            foreach ($paths as $path) {
+                $this->storage->delete($path);
+            }
+        });
     }
 
     /**
-     * Удаляет файлы старой версии записи (при обновлении).
+     * Удаляет файлы старой версии записи (при обновлении, после коммита).
+     *
+     * Пути берутся из записи в БД, а не из owner: в owner атрибут уже содержит новый файл.
+     * Если новый файл ляжет по тому же пути, порядок сохранится: удаление зарегистрировано
+     * в beforeSave раньше, чем сохранение в afterSave.
      */
     private function deleteOldFiles(): void
     {
@@ -410,7 +501,7 @@ final class UploadBehavior extends Behavior
         }
 
         $oldBehavior = self::findBehavior($oldModel, $this->attribute);
-        $oldBehavior->deleteCurrentFiles();
+        $this->deleteFilesAfterCommit($oldBehavior->currentFilePaths());
     }
 
     /**

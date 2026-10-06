@@ -1,0 +1,116 @@
+<?php
+
+/*
+ * Copyright (c) 2026 Besnovatyj. Licensed under the MIT License.
+ */
+
+declare(strict_types=1);
+
+namespace Besnovatyj\Upload\controllers\backend;
+
+use Besnovatyj\Kernel\controller\ControllerTrait;
+use Besnovatyj\Upload\repositories\ThumbnailFailureRepository;
+use Besnovatyj\Upload\services\ThumbnailMaintenanceService;
+use DomainException;
+use Yii;
+use yii\filters\VerbFilter;
+use yii\web\Controller;
+use yii\web\NotFoundHttpException;
+use yii\web\Response;
+
+/**
+ * Страница обслуживания превью: сквозной прогрев по модулям и журнал сбоев генерации.
+ *
+ * Действия только ставят задания в очередь и возвращают на страницу с flash-сообщением:
+ * сама генерация идёт в воркере, её итог виден в журнале сбоев и на плитке дашборда.
+ */
+class ThumbnailsController extends Controller
+{
+    use ControllerTrait;
+
+    public function __construct(
+        $id,
+        $module,
+        private readonly ThumbnailMaintenanceService $service,
+        private readonly ThumbnailFailureRepository $failures,
+        $config = [],
+    ) {
+        parent::__construct($id, $module, $config);
+    }
+
+    /**
+     * {@inheritdoc}
+     */
+    public function behaviors(): array
+    {
+        return [
+            'verbs' => [
+                'class' => VerbFilter::class,
+                'actions' => [
+                    'warm' => ['POST'],
+                    'retry' => ['POST'],
+                    'retry-all' => ['POST'],
+                ],
+            ],
+        ];
+    }
+
+    /**
+     * Источники превью и журнал сбоев.
+     */
+    public function actionIndex(): string
+    {
+        return $this->render('index', [
+            'sources' => $this->service->sources(),
+            'dataProvider' => $this->failures->dataProvider(),
+            'counts' => $this->failures->countByReason(),
+        ]);
+    }
+
+    /**
+     * Ставит прогрев одного источника (`key`) или всех (без `key`); `force=1` — перегенерация.
+     */
+    public function actionWarm(): Response
+    {
+        $request = Yii::$app->request;
+        $key = $request->post('key');
+        $force = (bool)$request->post('force');
+
+        try {
+            $sources = $this->service->warm(is_string($key) && $key !== '' ? $key : null, $force);
+            $labels = implode(', ', array_map(static fn($source): string => $source->label, $sources));
+            Yii::$app->session->setFlash(
+                'success',
+                ($force ? 'Перегенерация' : 'Прогрев') . ' превью поставлен в очередь: ' . ($labels !== '' ? $labels : 'источников нет') . '.',
+            );
+        } catch (DomainException $e) {
+            $this->handleDomainException($e, 'Не удалось поставить прогрев превью.');
+        }
+
+        return $this->redirect(['index']);
+    }
+
+    /**
+     * Повторяет генерацию одного превью из журнала.
+     *
+     * @throws NotFoundHttpException
+     */
+    public function actionRetry(int $id): Response
+    {
+        $this->service->retry($id);
+        Yii::$app->session->setFlash('success', 'Повтор генерации поставлен в очередь. Запись исчезнет, когда превью будет создано.');
+
+        return $this->goReferer();
+    }
+
+    /**
+     * Повторяет генерацию всех превью из журнала.
+     */
+    public function actionRetryAll(): Response
+    {
+        $count = $this->service->retryAll();
+        Yii::$app->session->setFlash('success', "Повтор генерации поставлен в очередь: $count превью.");
+
+        return $this->redirect(['index']);
+    }
+}

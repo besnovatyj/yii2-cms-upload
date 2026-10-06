@@ -89,6 +89,17 @@ class LocalStorage extends Component implements StorageInterface
     /**
      * {@inheritdoc}
      */
+    public function lastModified(string $relativePath): ?int
+    {
+        $absolutePath = $this->getAbsolutePath($relativePath);
+
+        // filemtime() берёт данные из stat-кеша PHP, заполненного is_file(): второго обращения к ФС нет.
+        return is_file($absolutePath) ? filemtime($absolutePath) : null;
+    }
+
+    /**
+     * {@inheritdoc}
+     */
     public function getAbsolutePath(string $relativePath): string
     {
         return $this->basePath . '/' . ltrim($relativePath, '/');

@@ -10,8 +10,14 @@ declare(strict_types=1);
 namespace Besnovatyj\Upload\heap;
 
 use Besnovatyj\Upload\heap\Storage\StorageInterface;
+use Besnovatyj\Upload\thumbnails\ThumbnailReport;
+use Besnovatyj\Upload\thumbnails\ThumbnailTarget;
+use Besnovatyj\Upload\thumbnails\ThumbnailTask;
+use Imagine\Image\ImageInterface;
+use Imagine\Image\ImagineInterface;
 use Throwable;
 use Yii;
+use yii\base\InvalidConfigException;
 use yii\imagine\BaseImage;
 use yii\imagine\Image;
 
@@ -20,11 +26,18 @@ use yii\imagine\Image;
  *
  * Ничего не знает о Yii2-моделях или behavior-ах — чистый сервис обработки изображений.
  * Делегирует файловые операции хранилищу (StorageInterface).
+ *
+ * Глобальное состояние yii2-imagine (`Image::$driver`) не трогает: оригинал открывается собственным
+ * экземпляром Imagine, а в `Image::thumbnail()`/`Image::resize()` передаётся уже открытый
+ * `ImageInterface` — в этом случае хелперы сами драйвер не выбирают (режим THUMBNAIL_OUTBOUND,
+ * которым пользуется Crop, к `Image::getImagine()` не обращается). Оригинал открывается один раз
+ * на все профили задания.
  */
-final readonly class ThumbnailGenerator
+final class ThumbnailGenerator
 {
-    private StorageInterface $storage;
-    private string $driver;
+    private readonly StorageInterface $storage;
+    private readonly string $driver;
+    private ?ImagineInterface $imagine = null;
 
     /**
      * @param StorageInterface $storage Хранилище для сохранения превью
@@ -40,53 +53,83 @@ final readonly class ThumbnailGenerator
     }
 
     /**
-     * Генерирует превью для изображения.
+     * Генерирует превью по заданию.
      *
-     * Пропускает генерацию, если превью уже существует.
-     * Ошибка одного профиля не останавливает генерацию остальных.
-     *
-     * @param string $sourceAbsolutePath Абсолютный путь к оригиналу изображения
-     * @param ThumbnailProfile[] $profiles Профили превью
-     * @param callable(ThumbnailProfile): string $pathFactory Возвращает относительный путь для каждого профиля
+     * Существующие превью пропускаются, в режиме `force` — пересоздаются.
+     * Ошибка одного профиля не останавливает генерацию остальных и попадает в отчёт.
      */
-    public function generate(string $sourceAbsolutePath, array $profiles, callable $pathFactory): void
+    public function generate(ThumbnailTask $task): ThumbnailReport
     {
-        if (!is_file($sourceAbsolutePath)) {
-            Yii::warning("Оригинал не найден: $sourceAbsolutePath", __METHOD__);
-            return;
+        if (!$this->storage->exists($task->sourcePath)) {
+            Yii::warning("Оригинал не найден: $task->sourcePath", __METHOD__);
+            return new ThumbnailReport(sourceMissing: true);
         }
 
-        Image::$driver = $this->driver;
-
-        foreach ($profiles as $profile) {
-            $this->generateOne($sourceAbsolutePath, $profile, $pathFactory);
+        $ready = [];
+        $pending = [];
+        foreach ($task->targets as $target) {
+            if (!$task->force && $this->storage->exists($target->path)) {
+                $ready[] = $target->path;
+            } else {
+                $pending[] = $target;
+            }
         }
+
+        if ($pending === []) {
+            return new ThumbnailReport(ready: $ready);
+        }
+
+        $sourceAbsolutePath = $this->storage->getAbsolutePath($task->sourcePath);
+
+        try {
+            $source = $this->getImagine()->open($sourceAbsolutePath);
+        } catch (Throwable $e) {
+            $message = "Не удалось открыть оригинал $task->sourcePath: {$e->getMessage()}";
+            Yii::error($message, __METHOD__);
+            $failed = [];
+            foreach ($pending as $target) {
+                $failed[$target->path] = $message;
+            }
+            return new ThumbnailReport(ready: $ready, failed: $failed);
+        }
+
+        $failed = [];
+        foreach ($pending as $target) {
+            $error = $this->generateOne($source, $sourceAbsolutePath, $target, $task->force);
+            if ($error === null) {
+                $ready[] = $target->path;
+            } else {
+                $failed[$target->path] = $error;
+            }
+        }
+
+        return new ThumbnailReport(ready: $ready, failed: $failed);
     }
 
     /**
      * Генерирует одно превью.
      *
-     * @param string $sourceAbsolutePath Абсолютный путь к оригиналу
-     * @param ThumbnailProfile $profile Профиль превью
-     * @param callable(ThumbnailProfile): string $pathFactory Возвращает относительный путь
+     * @return string|null Сообщение об ошибке или null при успехе
      */
-    private function generateOne(string $sourceAbsolutePath, ThumbnailProfile $profile, callable $pathFactory): void
+    private function generateOne(ImageInterface $source, string $sourceAbsolutePath, ThumbnailTarget $target, bool $force): ?string
     {
+        $profile = $target->profile;
+
+        if ($profile->width <= 0 || $profile->height <= 0) {
+            $message = "Невалидные размеры профиля '$profile->name': {$profile->width}x$profile->height";
+            Yii::warning($message, __METHOD__);
+            return $message;
+        }
+
+        $tempPath = null;
         try {
-            $relativePath = $pathFactory($profile);
-
-            if ($this->storage->exists($relativePath)) {
-                return;
-            }
-
-            if ($profile->width <= 0 || $profile->height <= 0) {
-                Yii::warning("Невалидные размеры профиля '$profile->name': {$profile->width}x$profile->height", __METHOD__);
-                return;
+            if ($force) {
+                $this->storage->delete($target->path);
             }
 
             $image = $profile->mode === ThumbnailMode::Crop
-                ? Image::thumbnail($sourceAbsolutePath, $profile->width, $profile->height)
-                : Image::resize($sourceAbsolutePath, $profile->width, $profile->height);
+                ? Image::thumbnail($source, $profile->width, $profile->height)
+                : Image::resize($source, $profile->width, $profile->height);
 
             // Сохраняем во временный файл, затем через storage.
             // Формат задаём ЯВНО (а не расширением пути): tempnam() даёт файл без расширения,
@@ -98,13 +141,34 @@ final readonly class ThumbnailGenerator
                 'quality' => $profile->quality,
             ]);
 
-            $this->storage->save($relativePath, $tempPath);
-            @unlink($tempPath);
+            $this->storage->save($target->path, $tempPath);
 
-            Yii::info("Превью создано: $relativePath (профиль: $profile->name)", __METHOD__);
+            Yii::info("Превью создано: $target->path (профиль: $profile->name)", __METHOD__);
+            return null;
         } catch (Throwable $e) {
-            Yii::error("Ошибка генерации превью '$profile->name': {$e->getMessage()}", __METHOD__);
+            $message = "Ошибка генерации превью '$profile->name' ($target->path): {$e->getMessage()}";
+            Yii::error($message, __METHOD__);
+            return $message;
+        } finally {
+            if (is_string($tempPath) && is_file($tempPath)) {
+                @unlink($tempPath);
+            }
         }
+    }
+
+    /**
+     * Собственный экземпляр Imagine под настроенный драйвер (лениво, один на генератор).
+     *
+     * @throws InvalidConfigException
+     */
+    private function getImagine(): ImagineInterface
+    {
+        return $this->imagine ??= match ($this->driver) {
+            BaseImage::DRIVER_IMAGICK => new \Imagine\Imagick\Imagine(),
+            BaseImage::DRIVER_GMAGICK => new \Imagine\Gmagick\Imagine(),
+            BaseImage::DRIVER_GD2 => new \Imagine\Gd\Imagine(),
+            default => throw new InvalidConfigException("ThumbnailGenerator: неизвестный драйвер '$this->driver'."),
+        };
     }
 
     /**

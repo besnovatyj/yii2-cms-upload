@@ -42,6 +42,17 @@ interface StorageInterface
     public function exists(string $relativePath): bool;
 
     /**
+     * Возвращает время последнего изменения файла (Unix timestamp) или null, если файла нет.
+     *
+     * Одним обращением отвечает и на «есть ли файл», и на «какой версии» — используется для
+     * cache-busting URL превью.
+     *
+     * @param string $relativePath Относительный путь в хранилище
+     * @return int|null
+     */
+    public function lastModified(string $relativePath): ?int;
+
+    /**
      * Возвращает абсолютный путь к файлу в файловой системе.
      *
      * @param string $relativePath Относительный путь в хранилище
