@@ -85,6 +85,19 @@ class ThumbnailFailureRepository
     }
 
     /**
+     * Последние сбои — для монитора очереди.
+     *
+     * @return ThumbnailFailure[]
+     */
+    public function latest(int $limit): array
+    {
+        return ThumbnailFailure::find()
+            ->orderBy(['updated_at' => SORT_DESC, 'id' => SORT_DESC])
+            ->limit($limit)
+            ->all();
+    }
+
+    /**
      * Список для админки: свежие сбои сверху.
      */
     public function dataProvider(): ActiveDataProvider

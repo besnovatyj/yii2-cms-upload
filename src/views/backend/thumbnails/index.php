@@ -7,6 +7,7 @@
 use Besnovatyj\Backend\Widgets\pagination\LinkPager;
 use Besnovatyj\Contracts\upload\ThumbnailSource;
 use Besnovatyj\Upload\entities\ThumbnailFailure;
+use Besnovatyj\Upload\widgets\queue\QueueMonitorWidget;
 use yii\data\ActiveDataProvider;
 use yii\grid\GridView;
 use yii\helpers\Html;
@@ -41,6 +42,13 @@ $warmButton = static function (?string $key, bool $force, string $label, string 
 $errorCount = $counts[ThumbnailFailure::REASON_ERROR] ?? 0;
 $staleCount = $counts[ThumbnailFailure::REASON_STALE] ?? 0;
 ?>
+
+<div class="card mb-3">
+    <div class="card-header">Очередь заданий</div>
+    <div class="card-body">
+        <?= QueueMonitorWidget::widget() ?>
+    </div>
+</div>
 
 <div class="card mb-3">
     <div class="card-header d-flex flex-wrap align-items-center gap-2">

@@ -1,0 +1,17 @@
+{
+    "name": "yii2-cms-upload-assets",
+    "version": "1.0.0",
+    "description": "TypeScript assets for besnovatyj/yii2-cms-upload",
+    "private": true,
+    "type": "module",
+    "scripts": {
+        "build": "tsc --noEmit && node esbuild.config.js",
+        "watch": "node esbuild.config.js --watch",
+        "clean": "rm -rf dist"
+    },
+    "license": "MIT",
+    "devDependencies": {
+        "esbuild": "^0.25.4",
+        "typescript": "^5.7.3"
+    }
+}

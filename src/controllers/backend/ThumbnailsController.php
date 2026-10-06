@@ -9,11 +9,14 @@ declare(strict_types=1);
 namespace Besnovatyj\Upload\controllers\backend;
 
 use Besnovatyj\Kernel\controller\ControllerTrait;
+use Besnovatyj\Upload\entities\ThumbnailFailure;
 use Besnovatyj\Upload\repositories\ThumbnailFailureRepository;
+use Besnovatyj\Upload\services\QueueStatistics;
 use Besnovatyj\Upload\services\ThumbnailMaintenanceService;
 use DomainException;
 use Yii;
 use yii\filters\VerbFilter;
+use yii\web\BadRequestHttpException;
 use yii\web\Controller;
 use yii\web\NotFoundHttpException;
 use yii\web\Response;
@@ -28,11 +31,15 @@ class ThumbnailsController extends Controller
 {
     use ControllerTrait;
 
+    /** Сколько последних сбоев отдавать монитору очереди */
+    private const int STATUS_LATEST_FAILURES = 10;
+
     public function __construct(
         $id,
         $module,
         private readonly ThumbnailMaintenanceService $service,
         private readonly ThumbnailFailureRepository $failures,
+        private readonly QueueStatistics $queue,
         $config = [],
     ) {
         parent::__construct($id, $module, $config);
@@ -47,6 +54,7 @@ class ThumbnailsController extends Controller
             'verbs' => [
                 'class' => VerbFilter::class,
                 'actions' => [
+                    'status' => ['GET'],
                     'warm' => ['POST'],
                     'retry' => ['POST'],
                     'retry-all' => ['POST'],
@@ -65,6 +73,52 @@ class ThumbnailsController extends Controller
             'dataProvider' => $this->failures->dataProvider(),
             'counts' => $this->failures->countByReason(),
         ]);
+    }
+
+    /**
+     * Состояние для монитора очереди (опрашивается виджетом раз в секунду).
+     *
+     * Счётчики очереди — по ВСЕЙ очереди приложения, не только по превью ({@see QueueStatistics}).
+     * Ошибки — нативным ErrorHandler (HTTP 4xx/5xx + JSON-тело Yii), успех — `{status: 'success', data}`.
+     *
+     * @return array{status: string, data: array<string, mixed>}
+     * @throws BadRequestHttpException
+     */
+    public function actionStatus(): array
+    {
+        Yii::$app->response->format = Response::FORMAT_JSON;
+
+        if (!Yii::$app->request->getIsAjax()) {
+            throw new BadRequestHttpException('Ожидается AJAX-запрос.');
+        }
+
+        $counts = $this->failures->countByReason();
+        $latest = array_map(
+            static fn(ThumbnailFailure $failure): array => [
+                'id' => $failure->id,
+                'path' => $failure->path,
+                'profile' => $failure->profile,
+                'reason' => $failure->reason,
+                'reasonLabel' => $failure->reasonLabel(),
+                'message' => $failure->message,
+                'attempts' => $failure->attempts,
+                'updatedAt' => $failure->updated_at,
+            ],
+            $this->failures->latest(self::STATUS_LATEST_FAILURES),
+        );
+
+        return [
+            'status' => 'success',
+            'data' => [
+                'time' => time(),
+                'queue' => $this->queue->counts(),
+                'failures' => [
+                    'error' => $counts[ThumbnailFailure::REASON_ERROR] ?? 0,
+                    'stale' => $counts[ThumbnailFailure::REASON_STALE] ?? 0,
+                    'latest' => $latest,
+                ],
+            ],
+        ];
     }
 
     /**

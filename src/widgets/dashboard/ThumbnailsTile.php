@@ -10,11 +10,9 @@ namespace Besnovatyj\Upload\widgets\dashboard;
 
 use Besnovatyj\Upload\entities\ThumbnailFailure;
 use Besnovatyj\Upload\repositories\ThumbnailFailureRepository;
-use Throwable;
+use Besnovatyj\Upload\services\QueueStatistics;
 use yii\base\Widget;
 use yii\helpers\Html;
-use yii\queue\interfaces\WaitingCountInterface;
-use yii\queue\Queue;
 
 /**
  * Плитка дашборда: состояние генерации превью.
@@ -28,7 +26,7 @@ class ThumbnailsTile extends Widget
 {
     public function __construct(
         private readonly ThumbnailFailureRepository $failures,
-        private readonly Queue $queue,
+        private readonly QueueStatistics $queue,
         $config = [],
     ) {
         parent::__construct($config);
@@ -43,7 +41,7 @@ class ThumbnailsTile extends Widget
         $rows = [
             $this->row('Ошибки генерации', (string)$errors, $errors > 0 ? 'text-danger' : 'text-success'),
             $this->row('Не появились вовремя', (string)$stale, $stale > 0 ? 'text-warning' : 'text-success'),
-            $this->row('Заданий в очереди (всего)', $this->waitingCount() ?? '—', 'text-body'),
+            $this->row('Заданий в очереди (всего)', (string)($this->queue->counts()['waiting'] ?? '—'), 'text-body'),
         ];
 
         $link = Html::a('Открыть журнал и прогрев', ['/Upload/backend/thumbnails/index'], ['class' => 'small']);
@@ -61,25 +59,5 @@ class ThumbnailsTile extends Widget
             Html::encode($label) . Html::tag('strong', Html::encode($value), ['class' => $valueClass]),
             ['class' => 'd-flex justify-content-between'],
         );
-    }
-
-    /**
-     * Число ожидающих заданий, если драйвер очереди его отдаёт.
-     *
-     * Статистика есть не у базового `Queue`, а у драйверов (redis, db, file), поэтому проверяется
-     * наличие метода. Недоступная очередь не должна ронять плитку.
-     */
-    private function waitingCount(): ?string
-    {
-        try {
-            if (!method_exists($this->queue, 'getStatisticsProvider')) {
-                return null;
-            }
-            $statistics = $this->queue->getStatisticsProvider();
-
-            return $statistics instanceof WaitingCountInterface ? (string)$statistics->getWaitingCount() : null;
-        } catch (Throwable) {
-            return null;
-        }
     }
 }

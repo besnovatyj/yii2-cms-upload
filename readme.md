@@ -295,6 +295,10 @@ ThumbnailDispatcherInterface::class => SyncThumbnailDispatcher::class,
 - таблицу `upload_thumbnail_failures` — журнал сбоев в БД (ошибки и «не появились вовремя»);
 - страницу `/Upload/backend/thumbnails/index` — журнал с повтором и сквозной прогрев/перегенерация
   по модулям, реализующим `Besnovatyj\Contracts\upload\ThumbnailSourceProvider`;
+- монитор очереди на той же странице (TypeScript, опрос раз в секунду, пауза на скрытой вкладке,
+  предупреждение об остановленном воркере). **Счётчики — по всей очереди приложения, не только
+  по превью.** Исходники — `assets/src/ts`, сборка — `npm install && npm run build` в `assets/`,
+  `assets/dist` коммитится;
 - плитку дашборда «Превью изображений»;
 - консоль: `php yii Upload/thumbnails/sources`, `Upload/thumbnails/warm [<ключ>] [--force]`,
   `Upload/thumbnails/regenerate <класс модели> [<атрибут>] [--force]`.
